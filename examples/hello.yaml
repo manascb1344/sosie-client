@@ -1,0 +1,6 @@
+version: 0
+name: hello
+entry: hello.py
+runtime: { language: python }
+runner: { label: ubuntu-latest }
+output: { capture: [stdout, stderr, exit_code] }
