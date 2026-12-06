@@ -73,6 +73,7 @@ class _Server:
                 "method": handler.command,
                 "auth": handler.headers.get("Authorization"),
                 "invite": handler.headers.get("X-Sosie-Invite"),
+                "client": handler.headers.get("X-Sosie-Client-Version"),
                 "body": sent,
             }
         )
