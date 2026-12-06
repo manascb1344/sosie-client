@@ -7,10 +7,12 @@ answer without a body this client can use.
 
 from __future__ import annotations
 
+import httpx
+import pytest
 from test_command_auth import REFUSAL, _Server
 from test_command_auth import serving as _serving
 
-from sosie.client import UNAUTHORIZED_REMEDY, ServerClient, ServerError
+from sosie.client import UNAUTHORIZED_REMEDY, ServerClient, ServerError, _sentence
 
 serving = _serving
 
@@ -145,7 +147,7 @@ def test_a_put_to_an_unreachable_store_is_one_sentence() -> None:
             "http://127.0.0.1:1/sosie/incoming/acme/J1.tar", b"tar"
         )
     except ServerError as exc:
-        assert str(exc).startswith("could not upload this job's files: ")
+        assert str(exc).startswith("could not upload this job's files to http://127.0.0.1:1/")
     else:
         raise AssertionError("a dead store accepted an upload")
 
@@ -170,3 +172,51 @@ def test_an_unauthorised_answer_is_the_same_sentence_whatever_it_said(serving) -
         assert str(exc) == UNAUTHORIZED_REMEDY
     else:
         raise AssertionError("a 401 was accepted")
+
+
+def test_a_servers_message_cannot_drive_the_terminal() -> None:
+    """A refusal is text we print, so the server must not be able to send escape sequences."""
+    hostile = {"error": {"code": "x", "message": "\x1b[2J\x1b]0;pwned\x07hello"}}
+    sentence = _sentence(hostile, 400)
+
+    assert "\x1b" not in sentence and "\x07" not in sentence
+    assert "hello" in sentence
+
+
+def test_a_malformed_answer_is_a_sentence_not_a_key_error(serving) -> None:
+    """Every documented key is required by the client before it reads one."""
+    for answer, call in (
+        ({}, lambda client: client.submit(MANIFEST)),
+        ({}, lambda client: client.job("J1")),
+        ({}, lambda client: client.result("J1")),
+        ({}, lambda client: client.logs("J1")),
+        ({"job": "not an object"}, lambda client: client.job("J1")),
+    ):
+        server = serving(200, answer)
+        with pytest.raises(ServerError):
+            call(_client(server))
+
+
+def test_a_cleartext_upload_url_is_refused_before_anything_is_sent(monkeypatch) -> None:
+    sent = []
+    monkeypatch.setattr(httpx, "put", lambda *a, **k: sent.append(a))
+    with pytest.raises(ServerError):
+        ServerClient("https://api.example").put_bundle("http://evil.example/x", b"tar")
+    assert sent == []
+
+
+def test_a_url_with_userinfo_is_redacted_from_the_error() -> None:
+    with pytest.raises(ServerError) as caught:
+        ServerClient("http://user:hunter2@127.0.0.1:1").whoami()
+
+    assert "hunter2" not in str(caught.value)
+    assert "127.0.0.1:1" in str(caught.value)
+
+
+def test_a_forbidden_answer_carries_the_servers_own_sentence(serving) -> None:
+    server = serving(403, {"error": {"code": "invite_invalid", "message": "an invite is required"}})
+    with pytest.raises(ServerError) as caught:
+        _client(server).signup("acme")
+
+    assert "invite_invalid" in str(caught.value)
+    assert "token" not in str(caught.value)

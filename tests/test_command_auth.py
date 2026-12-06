@@ -9,6 +9,8 @@ because what is under test is what the tenant's own client does with what a serv
 from __future__ import annotations
 
 import json
+import os
+import stat
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -17,6 +19,8 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
+from sosie.client import ServerError
+from sosie.commands.auth import server_url, store, stored
 from sosie.paths import tenant_token_path
 from sosie.tenant_cli import app
 
@@ -307,6 +311,7 @@ def test_a_token_file_that_is_not_json_reads_as_no_token(tmp_path, monkeypatch, 
     _fresh(tmp_path, monkeypatch, serving(200, {}).start())
     tenant_token_path().parent.mkdir(parents=True, exist_ok=True)
     tenant_token_path().write_text("not json at all", encoding="utf-8")
+    tenant_token_path().chmod(0o600)
     result = RUN.invoke(app, ["auth", "whoami"])
 
     assert result.exit_code == 1
@@ -344,3 +349,64 @@ def test_a_missing_server_is_a_usage_error_not_a_traceback(tmp_path, monkeypatch
 
     assert result.exit_code == 2
     assert "SOSIE_SERVER_URL" in result.output or "--server" in result.output
+
+
+def test_the_token_file_is_0600_from_its_first_byte(tmp_path, monkeypatch) -> None:
+    """The mode is set at creation, not by a chmod after the write that could crash first."""
+    _fresh(tmp_path, monkeypatch, "http://127.0.0.1:1")
+    monkeypatch.setattr(
+        "sosie.commands.auth.ensure_home",
+        lambda: (
+            tenant_token_path().parent.mkdir(parents=True, exist_ok=True)
+            or tenant_token_path().parent
+        ),
+    )
+    monkeypatch.setattr("sosie.commands.auth.tenant_token_path", tenant_token_path)
+    real_chmod = os.chmod
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+    old_umask = os.umask(0)
+    try:
+        store("tok-1", "acme")
+    finally:
+        os.umask(old_umask)
+        monkeypatch.setattr(os, "chmod", real_chmod)
+
+    assert stat.S_IMODE(tenant_token_path().stat().st_mode) == 0o600
+
+
+def test_a_token_file_others_can_read_is_refused(tmp_path, monkeypatch) -> None:
+    tenant_token_path().parent.mkdir(parents=True, exist_ok=True)
+    tenant_token_path().write_text('{"token": "tok-1"}', encoding="utf-8")
+    tenant_token_path().chmod(0o644)
+
+    with pytest.raises(ServerError) as caught:
+        stored()
+
+    assert "readable by other users" in str(caught.value)
+    assert "chmod 600" in str(caught.value)
+
+
+def test_a_cleartext_server_is_refused_unless_it_is_loopback() -> None:
+    with pytest.raises(typer.BadParameter):
+        server_url("http://example.com")
+    assert server_url("http://127.0.0.1:8765") == "http://127.0.0.1:8765"
+    assert server_url("https://api.example.com") == "https://api.example.com"
+
+
+def test_a_server_url_with_credentials_is_refused() -> None:
+    with pytest.raises(typer.BadParameter):
+        server_url("https://user:pass@api.example.com")
+
+
+def test_login_reads_the_token_from_stdin_without_echoing_it(
+    tmp_path, monkeypatch, serving
+) -> None:
+    url = serving(200, {"principal": {"id": "acc1", "tenant": "acme"}})
+    _fresh(tmp_path, monkeypatch, url.start())
+    result = RUN.invoke(
+        app, ["auth", "login", "--token", "-", "--server", url.start()], input="tok-from-stdin\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "tok-from-stdin" not in result.output
+    assert json.loads(tenant_token_path().read_text())["token"] == "tok-from-stdin"
