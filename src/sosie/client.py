@@ -12,9 +12,11 @@ result, so retrieve is a plain read.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -24,6 +26,11 @@ INVITE_HEADER = "X-Sosie-Invite"
 #: This build's API contract version, sent on every call so a server can refuse one it cannot serve.
 CLIENT_VERSION = 1
 CLIENT_VERSION_HEADER = "X-Sosie-Client-Version"
+#: Longest server text this client will print, so a hostile answer cannot flood a terminal.
+MAX_SENTENCE = 500
+#: Everything a terminal acts on: C0 and C1 controls, minus the newline and tab a message may keep.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
 UNAUTHORIZED_REMEDY = (
     "not authorised: the server did not accept that token - sign up with "
@@ -50,16 +57,71 @@ class Submission:
     upload: str | None = None
 
 
+def sanitize(text: str) -> str:
+    """Server text made safe to print: no control sequences, and a bounded length."""
+    return _CONTROL.sub("", text)[:MAX_SENTENCE]
+
+
+def redacted(url: str) -> str:
+    """A URL with any userinfo and query removed - a presigned URL's signature is a credential."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable address>"
+    host = parts.hostname or ""
+    if parts.port is not None:
+        host += ":" + str(parts.port)
+    return (parts.scheme + "://" + host + parts.path) if parts.scheme else host
+
+
+def checked_transfer_url(url: str) -> str:
+    """An upload URL this client will send job files to, or a refusal naming why not.
+
+    https anywhere, plain http only to this machine: a presigned URL is a bearer capability, and
+    cleartext would hand it, and the files, to anyone on the path.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise ServerError("the server offered an upload address that cannot be parsed") from None
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
+        return url
+    raise ServerError(
+        "refusing to upload over "
+        + (parts.scheme or "no scheme")
+        + ": the files would travel in the open - the server must offer https"
+    )
+
+
+def expect(payload: Any, *keys: str) -> dict[str, Any]:
+    """The answer, if it carries every key this client reads; one sentence otherwise.
+
+    A server from another version, a proxy's error page or a truncated body all arrive here as
+    something that is not the documented shape, and a KeyError is not an error report.
+    """
+    if not isinstance(payload, dict):
+        raise ServerError("the server's answer is not the documented object")
+    missing = [key for key in keys if key not in payload]
+    if missing:
+        raise ServerError(
+            "the server's answer is missing "
+            + ", ".join(missing)
+            + " - it may be running a different version"
+        )
+    return payload
+
+
 def _sentence(payload: Any, status: int) -> str:
     """The server's own message when it sent one, and the status when it did not.
 
     The refusal bodies are `{"error": {"code": ..., "message": ...}}` in the server's handlers, so
     this reads that shape instead of stringifying a body: a tenant needs the sentence, not a dump.
+    Both halves are sanitized - the server is not trusted with the terminal.
     """
     error = payload.get("error") if isinstance(payload, dict) else None
     if isinstance(error, dict) and isinstance(error.get("message"), str):
         code = error.get("code", "refused")
-        return str(code) + ": " + error["message"]
+        return sanitize(str(code)) + ": " + sanitize(error["message"])
     return "refused with status " + str(status)
 
 
@@ -78,16 +140,18 @@ class ServerClient:
         client state beside the token.
         """
         headers = {INVITE_HEADER: invite} if invite is not None else None
-        answer = self._call("POST", "/signup/" + tenant, headers=headers)
-        return str(answer.get("account", {}).get("tenant", tenant)), str(answer.get("token", ""))
+        answer = expect(self._call("POST", "/signup/" + tenant, headers=headers), "token")
+        account = answer.get("account")
+        named = account.get("tenant", tenant) if isinstance(account, dict) else tenant
+        return str(named), str(answer["token"])
 
     def whoami(self) -> dict[str, Any]:
         """The principal this token is, which is what makes it worth storing."""
-        return self._call("GET", "/v1/whoami")
+        return expect(self._call("GET", "/v1/whoami"), "principal")
 
     def submit(self, manifest: dict[str, Any]) -> Submission:
         """Post a compiled manifest; the platform assigns the job id and offers its upload URL."""
-        answer = self._call("POST", "/v1/jobs", body=manifest)
+        answer = expect(self._call("POST", "/v1/jobs", body=manifest), "job_id")
         upload = answer.get("upload")
         return Submission(
             job_id=str(answer["job_id"]),
@@ -100,10 +164,13 @@ class ServerClient:
         No Authorization header: a presigned URL carries its own signature in the query string, and
         sending another header changes the signed request, so the channel would refuse it.
         """
+        target = checked_transfer_url(url)
         try:
-            answer = httpx.put(url, content=payload, timeout=self.timeout)
+            answer = httpx.put(target, content=payload, timeout=self.timeout)
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
-            raise ServerError("could not upload this job's files: " + str(exc)) from None
+            raise ServerError(
+                "could not upload this job's files to " + redacted(url) + ": " + str(exc)
+            ) from None
         if not 200 <= answer.status_code < 300:
             # Any 2xx is an accepted object: the store may answer 200, 201 or 204.
             raise ServerError("the upload was refused with status " + str(answer.status_code))
@@ -120,15 +187,21 @@ class ServerClient:
 
     def job(self, job_id: str) -> dict[str, Any]:
         """One job's own state, read through the tenant's scope."""
-        return self._call("GET", "/v1/jobs/" + job_id)["job"]
+        job = expect(self._call("GET", "/v1/jobs/" + job_id), "job")["job"]
+        if not isinstance(job, dict):
+            raise ServerError("the server's job answer is not the documented object")
+        return job
 
     def result(self, job_id: str) -> dict[str, Any]:
         """The result's body - stdout, stderr, exit code and declared files."""
-        return self._call("GET", "/v1/jobs/" + job_id + "/result")["result"]
+        result = expect(self._call("GET", "/v1/jobs/" + job_id + "/result"), "result")["result"]
+        if not isinstance(result, dict):
+            raise ServerError("the server's result answer is not the documented object")
+        return result
 
     def logs(self, job_id: str) -> str:
         """The run's log, as the platform stored it."""
-        return str(self._call("GET", "/v1/jobs/" + job_id + "/logs")["logs"])
+        return str(expect(self._call("GET", "/v1/jobs/" + job_id + "/logs"), "logs")["logs"])
 
     def _call(
         self,
@@ -152,7 +225,9 @@ class ServerClient:
                 timeout=self.timeout,
             )
         except httpx.HTTPError as exc:
-            raise ServerError("could not reach " + self.base_url + ": " + str(exc)) from None
+            raise ServerError(
+                "could not reach " + redacted(self.base_url) + ": " + str(exc)
+            ) from None
         except (httpx.InvalidURL, UnicodeError) as exc:
             # Neither is an HTTPError, so both would otherwise escape as a traceback - past this
             # client and past the CLI's own handler. The UnicodeError comes from httpx encoding a
@@ -164,7 +239,7 @@ class ServerClient:
         except ValueError:
             payload = None
 
-        if answer.status_code in (401, 403):
+        if answer.status_code == 401:
             raise ServerError(UNAUTHORIZED_REMEDY)
         if answer.status_code >= 400:
             raise ServerError(_sentence(payload, answer.status_code))
