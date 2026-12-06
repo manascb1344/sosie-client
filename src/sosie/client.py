@@ -21,6 +21,9 @@ import httpx
 DEFAULT_TIMEOUT = 30.0
 BEARER = "Bearer "
 INVITE_HEADER = "X-Sosie-Invite"
+#: This build's API contract version, sent on every call so a server can refuse one it cannot serve.
+CLIENT_VERSION = 1
+CLIENT_VERSION_HEADER = "X-Sosie-Client-Version"
 
 UNAUTHORIZED_REMEDY = (
     "not authorised: the server did not accept that token - sign up with "
@@ -135,7 +138,9 @@ class ServerClient:
         *,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        sent = {"Authorization": BEARER + self.token} if self.token else {}
+        sent = {CLIENT_VERSION_HEADER: str(CLIENT_VERSION)}
+        if self.token:
+            sent["Authorization"] = BEARER + self.token
         if headers:
             sent.update(headers)
         try:

@@ -41,6 +41,7 @@ def test_submit_posts_the_manifest_and_returns_the_job_id(serving) -> None:
     assert accepted.upload is None, "a deployment with no channel offers nowhere to put files"
     assert server.seen[0]["body"] == MANIFEST
     assert server.seen[0]["auth"] == "Bearer tok-1"
+    assert server.seen[0]["client"] == "1", "the server is told which contract this build speaks"
     assert server.seen[0]["path"] == "/v1/jobs"
 
 
