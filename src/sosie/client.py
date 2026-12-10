@@ -20,12 +20,18 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from sosie.manifest import MANIFEST_VERSION
+
 DEFAULT_TIMEOUT = 30.0
 BEARER = "Bearer "
 INVITE_HEADER = "X-Sosie-Invite"
 #: This build's API contract version, sent on every call so a server can refuse one it cannot serve.
 CLIENT_VERSION = 1
 CLIENT_VERSION_HEADER = "X-Sosie-Client-Version"
+#: The API contract this build speaks, checked against the server's `/version` first.
+API_VERSION = 1
+#: The one route that answers before a principal exists and without a token: what a server speaks.
+VERSION_PATH = "/version"
 #: Longest server text this client will print, so a hostile answer cannot flood a terminal.
 MAX_SENTENCE = 500
 #: Everything a terminal acts on: C0 and C1 controls, minus the newline and tab a message may keep.
@@ -132,6 +138,39 @@ class ServerClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        #: Set once the server's contract has been read, so the check is one request per client.
+        self._contract_checked = False
+
+    def contract(self) -> dict[str, Any]:
+        """The server's `/version`, read once per client and checked against what this build speaks.
+
+        A server that speaks a newer API than this client, or a manifest version this build does not
+        know, is refused here - before any job, token or manifest is sent. A server that cannot be
+        reached, or answers something unreadable, is a sentence and not a traceback, like `_call`.
+        """
+        if self._contract_checked:
+            return {}
+        answer = expect(self._call("GET", VERSION_PATH, preflight=False), "api_version")
+        server_api = answer.get("api_version")
+        if server_api != API_VERSION:
+            raise ServerError(
+                "this server speaks API version "
+                + str(server_api)
+                + ", and this sosie speaks "
+                + str(API_VERSION)
+                + " - upgrade the sosie CLI"
+            )
+        versions = answer.get("manifest_versions")
+        if isinstance(versions, list) and MANIFEST_VERSION not in versions:
+            raise ServerError(
+                "this server does not accept manifest version "
+                + str(MANIFEST_VERSION)
+                + " - it accepts "
+                + ", ".join(str(one) for one in versions)
+                + "; upgrade the sosie CLI"
+            )
+        self._contract_checked = True
+        return answer
 
     def signup(self, tenant: str, *, invite: str | None = None) -> tuple[str, str]:
         """Create an account and hand back its token - the only time the server shows it.
@@ -210,7 +249,10 @@ class ServerClient:
         body: dict[str, Any] | None = None,
         *,
         headers: Mapping[str, str] | None = None,
+        preflight: bool = True,
     ) -> dict[str, Any]:
+        if preflight:
+            self.contract()
         sent = {CLIENT_VERSION_HEADER: str(CLIENT_VERSION)}
         if self.token:
             sent["Authorization"] = BEARER + self.token

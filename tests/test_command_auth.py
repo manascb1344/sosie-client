@@ -34,12 +34,25 @@ SIGNED_UP = {
 
 
 class _Server:
-    """A server on a real socket that answers one prepared status and body to any request."""
+    """A server on a real socket that answers one prepared status and body to any request.
+
+    `/version` is answered on its own, because the client reads it once before its first real
+    call: it is recorded in `versions` rather than `seen`, so a test that asserts on the calls a
+    command made keeps its indices, and a test that cares about the preflight reads `versions`.
+    """
 
     def __init__(self, status: int, body: dict[str, Any]):
         self.status = status
         self.body = body
         self.seen: list[dict[str, Any]] = []
+        self.versions: list[dict[str, Any]] = []
+        self.version_status = 200
+        self.version_body: dict[str, Any] = {
+            "version": "0.0.1",
+            "api_version": 1,
+            "min_client": 1,
+            "manifest_versions": [0],
+        }
         self.started = threading.Event()
         self.httpd: HTTPServer | None = None
 
@@ -51,7 +64,10 @@ class _Server:
                 outer._answer(self)
 
             def do_GET(self) -> None:
-                outer._answer(self)
+                if self.path == "/version":
+                    outer._answer_version(self)
+                else:
+                    outer._answer(self)
 
             def do_PUT(self) -> None:
                 outer._answer(self)
@@ -83,6 +99,15 @@ class _Server:
         )
         payload = json.dumps(self.body).encode()
         handler.send_response(self.status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        handler.wfile.write(payload)
+
+    def _answer_version(self, handler: BaseHTTPRequestHandler) -> None:
+        self.versions.append({"path": handler.path, "method": handler.command})
+        payload = json.dumps(self.version_body).encode()
+        handler.send_response(self.version_status)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(payload)))
         handler.end_headers()
