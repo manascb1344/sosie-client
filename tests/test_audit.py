@@ -16,7 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "sosie"
 
-#: Every address a tenant's client may build: the signup route and the job reads, nothing else.
+#: Every address a tenant's client may build: the signup route, the job reads, and the contract
+#: probe `/version` (which answers before a principal exists). Nothing else.
 ROUTE_ALLOWLIST = {
     "/signup/",
     "/v1/whoami",
@@ -25,6 +26,7 @@ ROUTE_ALLOWLIST = {
     "/start",
     "/result",
     "/logs",
+    "/version",
 }
 
 #: Refusal codes the *server* owns. The client renders whatever sentence it is given; it must not
