@@ -134,17 +134,27 @@ def test_no_pushed_commit_carries_a_private_reference() -> None:
     """CLT-22: the audit covers all pushed history, not just the working tree.
 
     Each commit's whole tree is read through `git grep`, with the same forbidden tokens as
-    `test_boundary.py`, except its own test file which must spell them. A shallow clone would hide
-    commits, so it is refused rather than trusted.
+    `test_boundary.py`, except its own test file which must spell them. CI checks out shallow, so a
+    shallow clone is deepened to full history first rather than trusted or skipped: a check that
+    skips in CI proves nothing.
     """
     shallow = subprocess.run(
         ["git", "rev-parse", "--is-shallow-repository"],
         cwd=ROOT,
         capture_output=True,
         text=True,
+        check=True,
         timeout=60,
     )
-    assert shallow.stdout.strip() == "false", "a shallow clone cannot prove its history"
+    if shallow.stdout.strip() == "true":
+        subprocess.run(
+            ["git", "fetch", "--unshallow", "--quiet"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
     commits = subprocess.run(
         ["git", "rev-list", "HEAD"],
         cwd=ROOT,
