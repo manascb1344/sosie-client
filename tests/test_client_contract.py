@@ -38,7 +38,6 @@ def test_a_server_with_a_newer_api_is_refused_before_anything_is_sent(serving) -
         ServerClient(server.start(), token="tok-1").job("J1")
 
     assert "API version 2" in str(caught.value)
-    assert "upgrade the sosie CLI" in str(caught.value)
     assert server.seen == [], "nothing past the preflight was sent"
 
 
@@ -56,13 +55,18 @@ def test_a_server_that_rejects_this_manifest_version_is_refused(serving) -> None
 
 def test_a_version_answer_missing_its_fields_is_a_sentence(serving) -> None:
     """An old server, or a proxy page, is a sentence - never a KeyError."""
-    server = serving(200, {})
-    server.version_body = {"version": "0.0.1"}
+    for answer in (
+        {"version": "0.0.1"},
+        {"api_version": 1},
+        {"api_version": 1, "manifest_versions": "0"},
+    ):
+        server = serving(200, {})
+        server.version_body = answer
 
-    with pytest.raises(ServerError) as caught:
-        ServerClient(server.start(), token="tok-1").job("J1")
+        with pytest.raises(ServerError):
+            ServerClient(server.start(), token="tok-1").job("J1")
 
-    assert "api_version" in str(caught.value)
+        assert server.seen == [], "a malformed contract is refused before the real call"
 
 
 def test_the_contract_probe_is_the_only_call_that_does_not_preflight_itself(serving) -> None:

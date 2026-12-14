@@ -158,16 +158,21 @@ class ServerClient:
                 + str(server_api)
                 + ", and this sosie speaks "
                 + str(API_VERSION)
-                + " - upgrade the sosie CLI"
+                + " - update whichever is older"
             )
-        versions = answer.get("manifest_versions")
-        if isinstance(versions, list) and MANIFEST_VERSION not in versions:
+        versions = expect(answer, "manifest_versions").get("manifest_versions")
+        if not isinstance(versions, list):
+            raise ServerError(
+                "the server's /version did not list the manifest versions it accepts - "
+                "it may be running a different version; update whichever is older"
+            )
+        if MANIFEST_VERSION not in versions:
             raise ServerError(
                 "this server does not accept manifest version "
                 + str(MANIFEST_VERSION)
                 + " - it accepts "
                 + ", ".join(str(one) for one in versions)
-                + "; upgrade the sosie CLI"
+                + "; update whichever is older"
             )
         self._contract_checked = True
         return answer
