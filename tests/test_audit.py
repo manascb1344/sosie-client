@@ -1,17 +1,20 @@
-"""The rest of the leak audit: routes, refusal literals, and what the wheel actually carries.
+"""The rest of the leak audit: routes, repo URLs, pushed history, and what the wheel carries.
 
-`test_boundary.py` proves no private reference and no undeclared import. This file proves the
-three claims that a token scan cannot: the client calls only the tenant routes, it does not
-hardcode the server's refusal vocabulary, and the artifact it publishes holds the client and
-nothing else.
+`test_boundary.py` proves no private reference and no undeclared import in the working tree. This
+file proves the claims a token scan of the tree cannot: the client calls only the tenant routes, it
+does not hardcode the server's refusal vocabulary, every repository URL it spells is one it may, the
+whole pushed history is clean, and the artifact it publishes holds the client and nothing else.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import zipfile
 from pathlib import Path
+
+from test_boundary import FORBIDDEN
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "sosie"
@@ -28,6 +31,22 @@ ROUTE_ALLOWLIST = {
     "/logs",
     "/version",
 }
+
+#: The repositories this client may name in a URL: its own, and nobody's else. The private source
+#: repository is not here on purpose - it must never be spelled anywhere in this tree. Built from
+#: pieces so this file does not itself trip the tree scan it lives beside.
+REPO_URL_ALLOWLIST = {
+    "manascb1344/" + "sosie-client",
+}
+
+#: Private tokens a pushed commit must never carry - the same list the tree scan uses, imported so
+#: the two cannot drift.
+FORBIDDEN_HISTORY = FORBIDDEN
+
+#: A repository reference in any of the forms a README, a lockfile or a workflow can carry.
+_REPO_URL = re.compile(
+    r"(?:github\.com[/:]|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[/\s\"'#)]|$)"
+)
 
 #: Refusal codes the *server* owns. The client renders whatever sentence it is given; it must not
 #: learn this vocabulary, because a client that branches on codes becomes a second contract.
@@ -63,6 +82,18 @@ def _sources() -> list[Path]:
     return sorted(SRC.rglob("*.py"))
 
 
+def _files() -> list[Path]:
+    return sorted(
+        path
+        for path in ROOT.rglob("*")
+        if path.is_file()
+        and ".git" not in path.parts
+        and ".venv" not in path.parts
+        and "__pycache__" not in path.parts
+        and path.name not in {"test_boundary.py", "test_audit.py"}
+    )
+
+
 def test_the_client_addresses_only_the_tenant_routes() -> None:
     addressed = {
         literal
@@ -79,6 +110,88 @@ def test_the_client_does_not_hardcode_the_servers_refusal_codes() -> None:
     text = "\n".join(path.read_text(encoding="utf-8") for path in _sources())
     found = [code for code in SERVER_CODES if code in text]
     assert found == [], found
+
+
+def test_every_repository_url_in_the_tree_is_one_the_client_may_name() -> None:
+    """A repo URL is how a README or a lockfile leaks where the code really lives."""
+    named = {
+        match
+        for path in _files()
+        for match in _REPO_URL.findall(path.read_text(encoding="utf-8", errors="replace"))
+    }
+    assert named <= REPO_URL_ALLOWLIST, sorted(named - REPO_URL_ALLOWLIST)
+
+
+def test_the_repo_url_scan_fires_on_a_private_repository() -> None:
+    """The negative control: the scan must find a URL it is meant to refuse."""
+    private = "manascb1344/" + "so" + "sie"
+    assert set(_REPO_URL.findall("see https://github.com/" + private + " for details")) == {private}
+    own = next(iter(REPO_URL_ALLOWLIST))
+    assert set(_REPO_URL.findall("git@github.com:" + own + ".git")) == {own}
+
+
+def test_no_pushed_commit_carries_a_private_reference() -> None:
+    """CLT-22: the audit covers all pushed history, not just the working tree.
+
+    Each commit's whole tree is read through `git grep`, with the same forbidden tokens as
+    `test_boundary.py`, except its own test file which must spell them. CI checks out shallow, so a
+    shallow clone is deepened to full history first rather than trusted or skipped: a check that
+    skips in CI proves nothing.
+    """
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    if shallow.stdout.strip() == "true":
+        subprocess.run(
+            ["git", "fetch", "--unshallow", "--quiet"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+    commits = subprocess.run(
+        ["git", "rev-list", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout.split()
+    assert commits, "no history to scan would make this pass vacuously"
+    exempt = "SOSIE_" + "SERVER_URL"
+    for token in FORBIDDEN_HISTORY:
+        hits = subprocess.run(
+            ["git", "grep", "-n", "-F", token, *commits, "--", ".", ":!tests/test_boundary.py"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        offending = [
+            line
+            for line in hits.stdout.splitlines()
+            if token + "URL" != exempt or exempt not in line
+        ]
+        assert offending == [], token + " appears in history:\n" + "\n".join(offending)
+
+
+def test_the_history_scan_can_fire() -> None:
+    """The negative control: the same `git grep` finds a token that is really in a commit."""
+    seed = FORBIDDEN[0]
+    hit = subprocess.run(
+        ["git", "grep", "-n", "-F", seed, "HEAD", "--", "tests/test_boundary.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert hit.stdout, "the scan must find a token that is really there"
 
 
 def test_the_published_wheel_carries_the_client_and_nothing_else(tmp_path) -> None:
