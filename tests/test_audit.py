@@ -1,9 +1,10 @@
-"""The rest of the leak audit: routes, repo URLs, pushed history, and what the wheel carries.
+"""The rest of the leak audit: routes, repo URLs, file types, pushed history, and the wheel.
 
 `test_boundary.py` proves no private reference and no undeclared import in the working tree. This
 file proves the claims a token scan of the tree cannot: the client calls only the tenant routes, it
-does not hardcode the server's refusal vocabulary, every repository URL it spells is one it may, the
-whole pushed history is clean, and the artifact it publishes holds the client and nothing else.
+does not hardcode the server's refusal vocabulary, every repository URL it spells is one it may,
+the pushed tree holds only allowlisted file types, the whole pushed history is clean, and the
+artifact it publishes holds the client and nothing else.
 """
 
 from __future__ import annotations
@@ -47,6 +48,12 @@ FORBIDDEN_HISTORY = FORBIDDEN
 _REPO_URL = re.compile(
     r"(?:github\.com[/:]|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[/\s\"'#)]|$)"
 )
+
+#: What kind of file the pushed tree may hold. A binary leak would pass a text token scan by being
+#: unreadable, so the audit names the shapes the tree is allowed to contain: a new kind of file is a
+#: decision, not a default. Names without a suffix are listed whole.
+ALLOWED_FILE_NAMES = {".gitignore", "LICENSE"}
+ALLOWED_FILE_SUFFIXES = {".py", ".md", ".toml", ".yml", ".yaml", ".lock"}
 
 #: Refusal codes the *server* owns. The client renders whatever sentence it is given; it must not
 #: learn this vocabulary, because a client that branches on codes becomes a second contract.
@@ -94,6 +101,29 @@ def _files() -> list[Path]:
     )
 
 
+def _disallowed_file_types(paths: list[str]) -> list[str]:
+    disallowed: list[str] = []
+    for path in paths:
+        if Path(path).name in ALLOWED_FILE_NAMES:
+            continue
+        if Path(path).suffix not in ALLOWED_FILE_SUFFIXES:
+            disallowed.append(path)
+    return disallowed
+
+
+def _tracked_files() -> list[str]:
+    """The files the pushed tree holds - not the working checkout's ignored build output."""
+    listed = subprocess.run(
+        ["git", "ls-files"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return [line for line in listed.stdout.splitlines() if line]
+
+
 def test_the_client_addresses_only_the_tenant_routes() -> None:
     addressed = {
         literal
@@ -128,6 +158,24 @@ def test_the_repo_url_scan_fires_on_a_private_repository() -> None:
     assert set(_REPO_URL.findall("see https://github.com/" + private + " for details")) == {private}
     own = next(iter(REPO_URL_ALLOWLIST))
     assert set(_REPO_URL.findall("git@github.com:" + own + ".git")) == {own}
+
+
+def test_the_tree_holds_only_allowlisted_file_types() -> None:
+    """CLT-21: a key, an archive or a database file must not ride along in the pushed tree."""
+    tracked = _tracked_files()
+    assert tracked, "an empty tree would make this pass vacuously"
+    assert _disallowed_file_types(tracked) == []
+
+
+def test_the_file_type_scan_fires_on_a_disallowed_file() -> None:
+    """The negative control: an ordinary tree passes, a disallowed file is reported."""
+    assert _disallowed_file_types(["src/sosie/client.py", "README.md", "LICENSE"]) == []
+    assert _disallowed_file_types(["secrets.env"]) == ["secrets.env"]
+    assert _disallowed_file_types(["bundle.tar", "job.json", "key.pem"]) == [
+        "bundle.tar",
+        "job.json",
+        "key.pem",
+    ]
 
 
 def test_no_pushed_commit_carries_a_private_reference() -> None:
