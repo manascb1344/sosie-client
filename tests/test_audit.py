@@ -55,6 +55,53 @@ _REPO_URL = re.compile(
 ALLOWED_FILE_NAMES = {".gitignore", "LICENSE"}
 ALLOWED_FILE_SUFFIXES = {".py", ".md", ".toml", ".yml", ".yaml", ".lock"}
 
+#: The exact pushed tree, path by path. A new file is a deliberate edit here, not a silent arrival:
+#: the tree scan beside this one reads the working checkout, which also holds ignored build output,
+#: so this is the only assertion of what is actually pushed. Sorted, and kept sorted by the test.
+EXPECTED_TRACKED_FILES = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/publish.yml",
+    ".gitignore",
+    "LICENSE",
+    "README.md",
+    "examples/hello.py",
+    "examples/hello.yaml",
+    "pyproject.toml",
+    "src/sosie/__init__.py",
+    "src/sosie/cli_common.py",
+    "src/sosie/cli_context.py",
+    "src/sosie/client.py",
+    "src/sosie/commands/__init__.py",
+    "src/sosie/commands/auth.py",
+    "src/sosie/commands/result.py",
+    "src/sosie/commands/tenant_logs.py",
+    "src/sosie/commands/tenant_status.py",
+    "src/sosie/commands/tenant_submit.py",
+    "src/sosie/compiler.py",
+    "src/sosie/manifest.py",
+    "src/sosie/pager.py",
+    "src/sosie/paths.py",
+    "src/sosie/refs.py",
+    "src/sosie/tenant_cli.py",
+    "src/sosie/verbosity.py",
+    "tests/test_audit.py",
+    "tests/test_boundary.py",
+    "tests/test_client.py",
+    "tests/test_client_contract.py",
+    "tests/test_command_auth.py",
+    "tests/test_command_retrieve_tenant.py",
+    "tests/test_command_status_tenant.py",
+    "tests/test_command_submit_dry_run.py",
+    "tests/test_command_submit_secrets.py",
+    "tests/test_command_submit_tenant.py",
+    "tests/test_compiler.py",
+    "tests/test_manifest.py",
+    "tests/test_pager.py",
+    "tests/test_refs.py",
+    "tests/test_tenant_cli.py",
+    "uv.lock",
+]
+
 #: Refusal codes the *server* owns. The client renders whatever sentence it is given; it must not
 #: learn this vocabulary, because a client that branches on codes becomes a second contract.
 OPERATOR_PREFIX = "/v1/" + "operator"
@@ -124,6 +171,11 @@ def _tracked_files() -> list[str]:
     return [line for line in listed.stdout.splitlines() if line]
 
 
+def _tree_drift(tracked: list[str], expected: list[str]) -> list[str]:
+    """What is in one tree and not the other, in both directions, as one sorted list."""
+    return sorted(set(tracked) ^ set(expected))
+
+
 def test_the_client_addresses_only_the_tenant_routes() -> None:
     addressed = {
         literal
@@ -176,6 +228,21 @@ def test_the_file_type_scan_fires_on_a_disallowed_file() -> None:
         "job.json",
         "key.pem",
     ]
+
+
+def test_the_pushed_tree_is_exactly_the_audited_one() -> None:
+    """CLT-21: exact tree - what is pushed is what the audit names, no more and no less."""
+    tracked = _tracked_files()
+    assert tracked, "an empty tree would make this pass vacuously"
+    assert tracked == sorted(EXPECTED_TRACKED_FILES), _tree_drift(tracked, EXPECTED_TRACKED_FILES)
+
+
+def test_the_exact_tree_scan_fires_on_an_added_and_a_missing_file() -> None:
+    """The negative control: both directions of drift are reported, and a matching tree is not."""
+    expected = ["LICENSE", "src/sosie/client.py"]
+    assert _tree_drift(expected, expected) == []
+    assert _tree_drift([*expected, "secrets.env"], expected) == ["secrets.env"]
+    assert _tree_drift(expected[:1], expected) == ["src/sosie/client.py"]
 
 
 def test_no_pushed_commit_carries_a_private_reference() -> None:
